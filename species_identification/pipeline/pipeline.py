@@ -751,9 +751,7 @@ class RoboRangerPipeline:
         enough information to answer directly. Keep these formatters dumb —
         no synthesis, no inference, just field lookup + sentence templating.
         """
-        # Stubs for now. Real implementations come next; returning None
-        # everywhere means this routing change is a no-op for output but
-        # exercises the new code path.
+        
         formatters = {
             Intent.DANGER:      self._format_danger,
             Intent.DIET:        self._format_diet,
@@ -765,8 +763,6 @@ class RoboRangerPipeline:
         fn = formatters.get(intent)
         return fn(blurb) if fn else None
 
-    # Stubs — return None so everything falls through to the LLM. Replace
-    # one at a time and watch the path counts shift in --profile output.
     # ----- direct-routing formatters ---------------------------------------
     #
     # Each formatter takes a Blurb and returns either:
