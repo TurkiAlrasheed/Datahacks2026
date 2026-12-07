@@ -13,7 +13,9 @@ What it does:
        int8     full-integer PTQ, representative set drawn from the TRAIN and
                 VAL splits only (never test)
        dynamic  int8 weights / float activations — use this for MobileNetV3:
-                full-int8 PTQ collapses its accuracy (see tests/eval_tflite.py)
+                full-int8 PTQ collapses its accuracy, because its activation
+                channels differ too much in range for one int8 scale per
+                tensor (see onDeviceAgentREADME.md, "Why full-int8 fails")
        float16, float32
   3. Write model_<quant>.tflite + model_manifest.json declaring the input
      domain (input_range), I/O dtype, image size, and class order, then load
@@ -142,9 +144,11 @@ QUANT_MODES = ("int8", "dynamic", "float16", "float32")
 def convert(model, rep_gen, io_dtype: str, quant: str = "int8") -> bytes:
     """
     int8     full-integer PTQ (int8 activations, integer I/O). Smallest and
-             fastest, but post-training quantization of MobileNetV3's
-             hard-swish/SE activations can destroy accuracy — measure with
-             tests/eval_tflite.py --keras before shipping.
+             fastest, but each activation tensor gets ONE scale for all its
+             channels, so a tensor whose channels differ widely in range
+             loses its small channels. That collapses MobileNetV3-Large to
+             ~17-21% top-1 (onDeviceAgentREADME.md, "Why full-int8 fails");
+             measure with tests/eval_tflite.py --keras before shipping.
     dynamic  int8 weights, float activations, float32 I/O. ~4x smaller than
              float32 with near-float accuracy; no calibration data needed.
     float16  float16 weights, float32 I/O.
