@@ -445,7 +445,7 @@ Feeding the wrong domain doesn't crash — it returns confident garbage. So ever
 Two problems this uncovered:
 
 1. **Training runs overwrote each other.** All three trainers wrote `best.keras`, `temperature.json`, `class_names.json`, `test_results.json` and `model_fp32.tflite` into the same `outputs/`. The deployed MobileNetV3-Large int8 file dated from May 19, while `temperature.json` came from a May 22 retrain that was never exported; `model_fp32.tflite` was actually the MobileNetV2 model; and both live-inference scripts shared one temperature file and one predictions log. Trainers now write to `outputs/<arch>/`, and temperature/threshold live in each model's manifest. `cnn/model_diagnostics.py` had the same problem: it read `best.keras` and `temperature.json` from the shared folder and assumed 320 px input for every model. It now takes `--arch`, reads from `outputs/<arch>/`, gets the image size from the model, and applies that architecture's input scaling.
-2. **Full-integer post-training quantization breaks MobileNetV3-Large.** Its hard-swish / squeeze-excite activations don't survive int8 PTQ. Measured through the device path (LiteRT, 4-view TTA) on a 2-images-per-class slice of test:
+2. **Full-integer post-training quantization breaks MobileNetV3-Large.** Its activation channels differ too much in range to share one int8 scale (see *Why full-int8 fails* below). Measured through the device path (LiteRT, 4-view TTA) on a 2-images-per-class slice of test:
 
 | Model | TTA top-1 (slice) | agrees with float model |
 |---|---|---|
@@ -455,6 +455,24 @@ Two problems this uncovered:
 | MobileNetV3-L dynamic-range (int8 weights, float activations) | 70.6% | 92.2% |
 
 The preprocessing in `live_inference_mv3.py` was actually correct for the MobileNetV3 graph; MobileNetV2 looked better because it was quantization-aware trained, not because of normalization.
+
+**Why full-int8 fails.** TFLite gives int8 weights one scale per output channel, but each activation tensor gets a single scale for all its channels. In 44 of the model's 120 int8 tensors the largest channel's range is 6× to over 30× the median channel's (max |x| per channel, on 24 test images). The step size is set by the big channels, so the small ones get one or two int8 levels. The stem is the worst case. In the first conv, one channel has an RMS of 52 while several sit near 3, and the int8 step is about 2.0. After the first hard-swish, one channel correlates with the float model at 0.006. The next depthwise and projection convs spread that damage: at the first block's projection conv, 14 of 16 channels correlate below 0.9 with float. `mobile_net_v3l.py` unfreezes the backbone only from layer 130 and keeps BatchNorm frozen, so the stem keeps its ImageNet weights and this imbalance comes with them.
+
+Hard-swish and squeeze-excite are not the cause as such. Hard-swish looked guilty because 14 of its 20 layers sit on imbalanced tensors. Each row below quantizes only the named group and keeps every other layer float. All rows use the same 300-image calibration as `export_tflite.py`, single view, on the full 777-image test split:
+
+| int8 only in | Layers | Top-1 |
+|---|---|---|
+| nothing (float model) | 0 | 78.9% |
+| hard-swish layers with balanced channels | 6 | 78.3% |
+| squeeze-excite blocks | 40 | 73.2% |
+| stem conv + first hard-swish | 2 | 51.5% |
+| hard-swish layers with imbalanced channels | 14 | 27.0% |
+| imbalanced tensors that are not hard-swish (conv, depthwise, mean, mul) | 30 | 25.5% |
+| every layer (full int8) | 120 | 20.7% |
+
+No calibration set fixes it. With every layer int8, 300 images under another seed, 1000 images, device-style `INTER_AREA` preprocessing, and calibrating on the test split itself all collapse to 6.6–20.7% top-1. Keeping layers float doesn't rescue it either: with all 44 imbalanced tensors float the model reaches only 61.1%, because a float layer's output is quantized again wherever an int8 layer reads it.
+
+`tf.lite.experimental.QuantizationDebugger`'s per-layer report hides all this. It divides each layer's error by that tensor's own scale. Most layers read as ordinary rounding noise (median 0.289 of a step, which is what rounding alone gives), a few squeeze-excite layers reach 1–2 steps, and the early layers don't stand out at all. The only large value is the final dense layer, at 34 steps. That large figure is a symptom: by then the features are wrong (cosine 0.54 with float), and the resulting logits fall outside the dense layer's calibrated output range. These numbers were measured on the laptop with `ai-edge-litert`, quantizing selected groups with the converter's `mlir_quantize` denylists.
 
 The two working candidates on the **full** test split (777 images), each with temperature and threshold fit on the full val split:
 
